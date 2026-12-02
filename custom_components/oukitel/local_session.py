@@ -35,6 +35,7 @@ from .local_scan import (
     _CMD_READ,
     _CMD_TELEMETRY,
     _CMD_WRITE,
+    _CMD_WRITE_ACK,
     _DEFAULT_READ_TAGS,
     _REPORT_MODE_LAN,
     _TAG_REPORT_MODE,
@@ -51,6 +52,7 @@ _INITIAL_TELEMETRY_TIMEOUT = 35.0
 _SILENCE_PROBE_THRESHOLD = 35.0
 _SESSION_RECYCLE_INTERVAL = 1800.0
 _CLOSE_TIMEOUT = 5.0
+_WRITE_ACK_TIMEOUT = 3.0
 
 
 class LocalSessionError(Exception):
@@ -87,6 +89,9 @@ class LocalSession:
         self._session_start_time: float = time.monotonic()
         self._got_telemetry: bool = False
         self.recycled: bool = False
+        self._write_ack_event = asyncio.Event()
+        self._write_ack_lock = asyncio.Lock()
+        self._pending_write_tag: int | None = None
 
     def _next_pid(self) -> int:
         self._packet_id += 1
@@ -145,12 +150,31 @@ class LocalSession:
             for _pid, cmd, payload in self._assembler.feed(chunk):
                 await self._handle(cmd, payload)
 
-    async def send_write(self, tag: int, kind: str, value: Any) -> None:
-        body = ttlv_encode([(tag, kind, value)])
-        ciphertext = aes_encrypt(self._key, self._iv, body)
-        frame = build_frame(self._next_pid(), _CMD_WRITE, ciphertext)
-        self._writer.write(frame)
-        await self._writer.drain()
+    async def send_write(
+        self,
+        tag: int,
+        kind: str,
+        value: Any,
+        ack_timeout: float = _WRITE_ACK_TIMEOUT,
+    ) -> None:
+        if not self._writer or self._writer.is_closing() or not self._iv:
+            raise LocalSessionError("LAN socket not connected")
+        async with self._write_ack_lock:
+            self._write_ack_event.clear()
+            self._pending_write_tag = tag
+            body = ttlv_encode([(tag, kind, value)])
+            ciphertext = aes_encrypt(self._key, self._iv, body)
+            frame = build_frame(self._next_pid(), _CMD_WRITE, ciphertext)
+            self._writer.write(frame)
+            await self._writer.drain()
+            try:
+                await asyncio.wait_for(self._write_ack_event.wait(), timeout=ack_timeout)
+            except asyncio.TimeoutError as exc:
+                raise LocalSessionError(
+                    f"No WRITE_ACK or telemetry confirmation for tag {tag} within {ack_timeout:.1f}s"
+                ) from exc
+            finally:
+                self._pending_write_tag = None
 
     async def request_read(self) -> None:
         """Trigger immediate telemetry ping safely without UART write saturation."""
@@ -305,7 +329,8 @@ class LocalSession:
             if cmd == _CMD_PING:
                 await self._send_raw(_CMD_PONG)
             return
-        if cmd == 28726:
+        if cmd == _CMD_WRITE_ACK:
+            self._write_ack_event.set()
             return
         if cmd in (_CMD_TELEMETRY, _CMD_READ, _CMD_WRITE, 18, 20, 21, 36, 38):
             try:
@@ -314,6 +339,8 @@ class LocalSession:
                 if fields:
                     self._got_telemetry = True
                     self._last_telemetry_time = time.monotonic()
+                    if self._pending_write_tag is not None and self._pending_write_tag in fields:
+                        self._write_ack_event.set()
                     self._on_telemetry(fields)
             except Exception as exc:
                 _LOGGER.debug("oukitel: Could not decode frame cmd=%s: %s", cmd, exc)

@@ -103,6 +103,61 @@ class SwitchProtocolDetectionTests(unittest.TestCase):
         self.assertFalse(coord._lan_state["ac_switch"])
         self.assertFalse(coord._lan_state[43])
 
+    def test_cold_boot_offline_has_no_zero_defaults_and_is_stale(self):
+        """Issue #10: cold boot while station is offline must not fabricate 0s and must flag telemetry_stale."""
+        import time
+        from custom_components.oukitel.coordinator import _build_paused_data
+
+        self.assertEqual(_build_paused_data(None), {})
+
+        client = DummyClient()
+        client.is_online = False
+        coord = DummyCoord(client)
+        coord._lan_last_report = None
+        coord._has_received_telemetry = False
+        coord._created_at = time.monotonic() - 10.0
+
+        self.assertTrue(coord.telemetry_stale)
+        self.assertGreaterEqual(coord.last_telemetry_age, 9)
+
+    def test_send_write_waits_for_write_ack_or_times_out(self):
+        """Issue #10: send_write must wait for CMD 28726 WRITE_ACK and raise on timeout."""
+        import asyncio
+        import base64
+        from custom_components.oukitel.local_session import LocalSession, LocalSessionError
+        from custom_components.oukitel.local_scan import _CMD_WRITE_ACK
+
+        class FakeWriter:
+            def __init__(self):
+                self.written = []
+            def is_closing(self):
+                return False
+            def write(self, data):
+                self.written.append(data)
+            async def drain(self):
+                pass
+
+        async def _run():
+            key_b64 = base64.b64encode(b"0123456789abcdef").decode()
+            sess = LocalSession("127.0.0.1", key_b64, lambda _: None)
+            sess._writer = FakeWriter()
+            sess._iv = b"1234567890123456"
+
+            # 1. Timeout when no WRITE_ACK arrives
+            with self.assertRaises(LocalSessionError):
+                await sess.send_write(6, "struct", [(1, "bool", False)], ack_timeout=0.05)
+
+            # 2. Succeeds when _CMD_WRITE_ACK arrives
+            async def _deliver_ack():
+                await asyncio.sleep(0.02)
+                await sess._handle(_CMD_WRITE_ACK, b"")
+
+            ack_task = asyncio.create_task(_deliver_ack())
+            await sess.send_write(6, "struct", [(1, "bool", True)], ack_timeout=0.5)
+            await ack_task
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

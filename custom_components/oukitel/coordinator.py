@@ -195,8 +195,14 @@ def _unpack_port_data(target: dict[str, Any]) -> None:
 
 
 def _build_paused_data(source: dict[str, Any] | None) -> dict[str, Any]:
-    """Zero out active wattage, currents, remaining times, and outputs when paused while preserving battery SoC and temps."""
-    data = dict(source or {})
+    """Zero out active wattage, currents, remaining times, and outputs when paused while preserving battery SoC and temps.
+
+    When source is None/empty (e.g. cold boot while the station is asleep/offline),
+    return an empty dict so numeric sensors come up as 'unknown' rather than fabricated 0s.
+    """
+    if not source:
+        return {}
+    data = dict(source)
     zero_fields = (
         "total_input_power",
         "total_output_power",
@@ -397,6 +403,8 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         self._lan_hibernating: bool = False
         self._lan_wake_event = asyncio.Event()
         self._last_cloud_online: bool = True
+        self._created_at: float = time.monotonic()
+        self._has_received_telemetry: bool = False
         self._last_lan_attempt: float = time.monotonic()
         self._lan_setup_in_flight: bool = False
         self._lan_setup_attempts: int = 0
@@ -1002,9 +1010,14 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
                 continue
 
     def _telemetry_is_stale(self) -> bool:
-        """Return True when the LAN session is alive but silent for too long."""
+        """Return True when telemetry is stale or no frame has arrived since boot while offline."""
         if self._lan_last_report is None:
-            return False
+            if self._has_received_telemetry:
+                return False
+            if not getattr(self.client, "is_online", True):
+                return True
+            age = max(0.0, time.monotonic() - getattr(self, "_created_at", time.monotonic()))
+            return age > _LAN_STALE_TIMEOUT
         return (time.monotonic() - self._lan_last_report) > _LAN_STALE_TIMEOUT
 
     @property
@@ -1014,9 +1027,11 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
 
     @property
     def last_telemetry_age(self) -> int | None:
-        """Seconds since the last LAN report, evaluated live."""
+        """Seconds since the last LAN report, or since startup when no frame has arrived yet."""
         if self._lan_last_report is None:
-            return None
+            if self._has_received_telemetry:
+                return None
+            return int(max(0.0, time.monotonic() - getattr(self, "_created_at", time.monotonic())))
         return int(max(0.0, time.monotonic() - self._lan_last_report))
 
     def _apply_telemetry_freshness(self, data: dict, cloud: bool = False) -> None:
@@ -1027,8 +1042,8 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         reports a different battery/power/temperature fingerprint.
         """
         if self._lan_last_report is None:
-            data.setdefault("telemetry_stale", False)
-            data["last_telemetry_age"] = None
+            data["telemetry_stale"] = self._telemetry_is_stale()
+            data["last_telemetry_age"] = self.last_telemetry_age
             return
 
         age = max(0.0, time.monotonic() - self._lan_last_report)
@@ -1068,6 +1083,7 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         if self._paused:
             return
         self._lan_last_report = time.monotonic()
+        self._has_received_telemetry = True
         self._lan_session_got_telemetry = True
         self._lan_silent_sessions = 0
         self._lan_hibernating = False
@@ -1259,26 +1275,15 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         return data
 
     async def _update_lan_offline(self) -> dict:
-        """Provide baseline operational data when booting offline with an active LAN session."""
+        """Provide cached data when offline without fabricating zero telemetry on cold boot."""
         data = dict(self._lan_state)
         if self.data:
             data.update(self.data)
-        data.setdefault("online", True)
-        data.setdefault("wifi_signal", -60)
-        data.setdefault("battery_soc", 0)
-        data.setdefault("total_input_power", 0)
-        data.setdefault("total_output_power", 0)
-        data.setdefault("ac_output_power", 0)
-        data.setdefault("dc_output_power", 0)
-        data.setdefault("usb_power", 0)
-        data.setdefault("charging_time", 0)
-        data.setdefault("remaining_time", 0)
-        data.setdefault("ac_switch", False)
-        data.setdefault("dc_switch", False)
-        data.setdefault("usb_switch", False)
+        data["online"] = bool(self._lan_active)
         for k, v in self._static_metadata.items():
             if k not in data or data[k] is None:
                 data[k] = v
+        self._apply_telemetry_freshness(data)
         self._apply_user_overrides(data)
         return data
 
@@ -1502,6 +1507,7 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
 
         merged = dict(self.data or {})
         merged.update(data)
+        self._has_received_telemetry = True
         for k in STATIC_METADATA_KEYS:
             if k in merged and merged[k] is not None:
                 self._static_metadata[k] = merged[k]

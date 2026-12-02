@@ -508,7 +508,8 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
             val = self.coordinator.data.get("temp")
             return val if val is not None else None
 
-        # 7. Individual port outputs and power metrics default to 0 if None/inactive (prevents "Unknown" states)
+        # 7. Individual port outputs and power metrics default to 0 if None/inactive once telemetry exists
+        #    (on cold boot with station asleep/offline, leave as None/unknown instead of fabricating 0s)
         if self._key in (
             "ac_output_power",
             "dc_output_power",
@@ -524,7 +525,11 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
             "dc_input",
         ):
             val = self.coordinator.data.get(self._key)
-            return val if val is not None else 0
+            if val is not None:
+                return val
+            if self.coordinator.data.get("online") is False and "battery_percentage" not in self.coordinator.data:
+                return None
+            return 0
 
         # 8. Temperature: return unit temperature, fallback to inverter_temp
         if self._key == "temp":
@@ -534,10 +539,10 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
             val = self.coordinator.data.get("inverter_temp")
             return val if val is not None else None
 
-        # 9. Battery default to 0 if not received
+        # 9. Battery: return None (unknown) if not yet received instead of fabricating 0%
         if self._key == "battery_percentage":
             val = self.coordinator.data.get("battery_percentage")
-            return val if val is not None else 0
+            return val if val is not None else None
 
         # 10. WiFi signal default
         if self._key == "wifi_signal":
