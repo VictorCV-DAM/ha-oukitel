@@ -37,7 +37,7 @@ BROKER_PORT = 8886
 
 HFR_TAG = 100
 HFR_VALUE = 3
-STIMULUS_SECONDS = 5.0
+STIMULUS_SECONDS = 15.0
 
 # 32-character persistent Device Secret for 100% offline local sessions
 LOCAL_DEVICE_SECRET = "0123456789abcdef0123456789abcdef"
@@ -257,6 +257,31 @@ class CloudBridge:
     ) -> bool:
         diag_log("BRIDGE_MQTT_PACKET", peer=eti, type=tipo, length=len(body))
         if tipo == _CONNECT:
+            old_writer = self._writer
+            old_base = self._down_base
+            if old_writer is not None and old_writer is not writer:
+                # 12-hour module reconnect: send 0x00A3 {1: 10450, 2: 2} (QIOT_CONN_ERR_DEVICE_INSIDE)
+                # on the previous socket and close it cleanly, matching official cloud behavior.
+                try:
+                    if old_base and not old_writer.is_closing():
+                        self._pid += 1
+                        a3_frame = build_frame(
+                            self._pid,
+                            163,  # 0x00A3
+                            ttlv_encode([(1, "num", 10450), (2, "num", 2)]),
+                        )
+                        a3_pkt = self._pacchetto_publish(f"{old_base}/sys".encode(), a3_frame, qos=0)
+                        old_writer.write(a3_pkt)
+                        await old_writer.drain()
+                except Exception:
+                    pass
+                try:
+                    old_writer.close()
+                except Exception:
+                    pass
+                self._connections.discard(old_writer)
+                _LOGGER.info("oukitel: [Zero-Cloud] Replaced previous client socket cleanly with 0x00A3 (10450)")
+
             self._writer = writer
             cid, user, pwd = _parse_mqtt_connect(body)
             self._client_id = cid
@@ -350,13 +375,14 @@ class CloudBridge:
                         uptime_str,
                     )
                     b9_payload = ttlv_encode([
+                        (24, "str", "+00:00"),
                         (25, "str", uptime_str),
                         (26, "str", now_ms),
                         (27, "str", now_ms),
+                        (28, "num", 0),
                     ])
                     frame_b9 = build_frame(_p if _p else self._pid, 185, b9_payload)
-                    await self._send_downlink("sys", frame_b9, qos=1)
-                    await self._send_downlink("sys_", b9_payload, qos=1)
+                    await self._send_downlink("sys", frame_b9, qos=0)
                     continue
 
                 # 2. Handle Station Pairing & Control Requests (drop from telemetry to avoid string/metadata tag pollution)
@@ -373,8 +399,10 @@ class CloudBridge:
                     await self._send_downlink("bus", build_frame(_p, 28756, ttlv_encode([(1, "num", 0), (2, "num", 0)])), qos=1)
                     continue
 
-                # Ignore non-telemetry protocol command frames
-                if _c in (184, 185, 28720, 28721, 28722, 28723, 28724, 28725, 28726, 28727, 28728, 28753, 28754, 28755, 28756, 28773, 28774):
+                # 3. Accept ONLY thing-model telemetry frames (CMD 0x0012=18 read response, 0x0014=20 push report)
+                # Strictly ignores module metadata frames like 0x0044 (SDK version "2.19.0_beta"), 0x0034, 0x0115, etc.
+                if _c not in (18, 20) or (topic and "/bus" not in topic):
+                    _LOGGER.debug("oukitel: [Zero-Cloud] Ignoring non-telemetry frame cmd=0x%04X on topic=%s", _c, topic)
                     continue
 
                 self._has_telemetry = True

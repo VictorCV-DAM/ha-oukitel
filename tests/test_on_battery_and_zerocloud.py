@@ -215,6 +215,63 @@ class CloudBridgeDisconnectTests(unittest.IsolatedAsyncioTestCase):
         mock_server.close.assert_not_called()
         self.assertIs(bridge._server, mock_server)
 
+    async def test_12h_reconnect_closes_old_writer_with_00a3(self):
+        """A new CONNECT must send 0x00A3 {1: 10450, 2: 2} on the previous socket and close it."""
+        from unittest.mock import AsyncMock
+        from custom_components.oukitel.local_frame import FrameAssembler
+
+        hass = MagicMock()
+        bridge = CloudBridge(hass, on_telemetry=MagicMock(), port=18886)
+
+        old_writer = MagicMock()
+        old_writer.is_closing.return_value = False
+        old_writer.drain = AsyncMock()
+        bridge._writer = old_writer
+        bridge._down_base = "q/2/d/p11tzc/dev1"
+        bridge._connections.add(old_writer)
+
+        new_writer = MagicMock()
+        new_writer.is_closing.return_value = False
+        new_writer.drain = AsyncMock()
+
+        # Minimal MQTT 3.1.1 CONNECT packet body (proto="MQTT", level=4, flags=0, keepalive=60, cid="dev1")
+        connect_body = b"\x00\x04MQTT\x04\x00\x00\x3c\x00\x04dev1"
+        await bridge._handle_packet(new_writer, "192.168.1.50:1234", 1, 0, connect_body, FrameAssembler())
+
+        old_writer.write.assert_called_once()
+        sent_pkt = old_writer.write.call_args[0][0]
+        self.assertIn(b"q/2/d/p11tzc/dev1/sys", sent_pkt)
+        old_writer.close.assert_called_once()
+        self.assertIs(bridge._writer, new_writer)
+
+    async def test_0044_metadata_frame_filtered_from_telemetry(self):
+        """CMD 0x0044 (module SDK version '2.19.0_beta') must NOT reach _on_telemetry."""
+        from unittest.mock import AsyncMock
+        from custom_components.oukitel.local_frame import FrameAssembler, build_frame, ttlv_encode
+
+        hass = MagicMock()
+        on_telemetry = MagicMock()
+        bridge = CloudBridge(hass, on_telemetry=on_telemetry, port=18886)
+        writer = MagicMock()
+        writer.is_closing.return_value = False
+        writer.drain = AsyncMock()
+        bridge._writer = writer
+        bridge._down_base = "q/2/d/p11tzc/dev1"
+
+        # 0x0044 (68) with tag 11 = "2.19.0_beta" on .../sys
+        frame_0044 = build_frame(1, 0x0044, ttlv_encode([(11, "str", "2.19.0_beta")]))
+        topic = b"q/2/u/p11tzc/dev1/sys"
+        pub_body = len(topic).to_bytes(2, "big") + topic + frame_0044
+        await bridge._handle_packet(writer, "192.168.1.50:1234", 3, 0, pub_body, FrameAssembler())
+        on_telemetry.assert_not_called()
+
+        # Genuine telemetry CMD 0x0014 (20) on .../bus MUST pass through
+        frame_0014 = build_frame(2, 0x0014, ttlv_encode([(56, "num", 85)]))
+        topic_bus = b"q/2/u/p11tzc/dev1/bus"
+        pub_bus = len(topic_bus).to_bytes(2, "big") + topic_bus + frame_0014
+        await bridge._handle_packet(writer, "192.168.1.50:1234", 3, 0, pub_bus, FrameAssembler())
+        on_telemetry.assert_called_once_with({56: 85})
+
 
 if __name__ == "__main__":
     unittest.main()
