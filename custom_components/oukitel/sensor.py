@@ -35,6 +35,7 @@ from .const import (
     DEFAULT_FIXED_PRICE,
     DOMAIN,
     ENTITY_DESCRIPTIONS,
+    MODE_LAN,
     VERSION,
     get_battery_capacity_wh,
     get_entity_description,
@@ -605,7 +606,7 @@ class OukitelConnectionModeSensor(CoordinatorEntity, SensorEntity):
     _attr_name = None
     _attr_icon = "mdi:lan-connect"
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["LAN", "Cloud", "Paused"]
+    _attr_options = ["LAN", "Cloud", "Paused", "Disconnected"]
 
     def __init__(self, coordinator: OukitelDataCoordinator, client) -> None:
         super().__init__(coordinator)
@@ -622,14 +623,22 @@ class OukitelConnectionModeSensor(CoordinatorEntity, SensorEntity):
         if self.coordinator.is_paused:
             return "Paused"
         is_lan = self.coordinator._lan_active and getattr(self.coordinator, "_lan_has_valid_telemetry", False)
-        return "LAN" if is_lan else "Cloud"
+        if is_lan:
+            return "LAN"
+        if getattr(self.coordinator, "connection_mode", None) == MODE_LAN:
+            return "Disconnected"
+        return "Cloud"
 
     @property
     def icon(self) -> str:
         if self.coordinator.is_paused:
             return "mdi:pause-circle-outline"
         is_lan = self.coordinator._lan_active and getattr(self.coordinator, "_lan_has_valid_telemetry", False)
-        return "mdi:lan-connect" if is_lan else "mdi:cloud-outline"
+        if is_lan:
+            return "mdi:lan-connect"
+        if getattr(self.coordinator, "connection_mode", None) == MODE_LAN:
+            return "mdi:lan-disconnect"
+        return "mdi:cloud-outline"
 
     @property
     def extra_state_attributes(self) -> dict:

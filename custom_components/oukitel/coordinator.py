@@ -1231,13 +1231,14 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("oukitel: Polling skipped — integration is paused (returning zeroed power metrics)")
             return _build_paused_data(self.data or self._lan_state)
 
-        # In Auto mode, if LAN session is dead or never started, periodically retry starting LAN
+        # In Auto or Solo LAN mode, if LAN session is dead or never started, periodically retry starting LAN
         now = time.monotonic()
+        retry_interval = 30.0 if self.connection_mode == MODE_LAN else _LAN_RETRY_INTERVAL
         if (
-            self.connection_mode == MODE_AUTO
+            self.connection_mode in (MODE_AUTO, MODE_LAN)
             and not self._lan_active
             and (self._lan_listen_task is None or self._lan_listen_task.done())
-            and (now - self._last_lan_attempt >= _LAN_RETRY_INTERVAL)
+            and (now - self._last_lan_attempt >= retry_interval)
         ):
             self._last_lan_attempt = now
             self._lan_hibernating = False
