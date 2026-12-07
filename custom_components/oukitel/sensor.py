@@ -308,10 +308,12 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        """Return True if entity is available; preserves state across transient network blips."""
+        """Return True if entity is available; marks live telemetry unavailable when stale (>90s)."""
         if not super().available:
             return False
         if self.coordinator.is_paused:
+            return False
+        if self._key not in ("BMS_Version", "AC_Version") and getattr(self.coordinator, "telemetry_stale", False):
             return False
         return True
 
