@@ -1484,10 +1484,13 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
             (self.connection_mode == MODE_CLOUD or (self.connection_mode == MODE_AUTO and self._lan_connected_at == 0.0))
             and (now - self.last_user_command_time) >= 15.0
         )
-        wake_interval = DEFAULT_WAKE_INTERVAL if self.connection_mode == MODE_CLOUD else 120.0
+        wake_interval = 45.0 if self.connection_mode == MODE_CLOUD else 120.0
         if can_wake and (now - self.last_wake_time >= wake_interval):
+            # In Cloud-only mode, Oukitel's cloud shadow caches high_frequency_reporting=3 even after
+            # the station firmware expires its ~60-90s lease, so proactively renew every 45s.
             needs_wake = (
-                not data
+                self.connection_mode == MODE_CLOUD
+                or not data
                 or data.get("high_frequency_reporting") in ("0", 0, None)
                 or (self.data and self.data.get("telemetry_stale"))
             )
