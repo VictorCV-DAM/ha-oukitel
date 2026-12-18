@@ -158,6 +158,14 @@ class SwitchProtocolDetectionTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_lan_lease_renewal_interval_per_model(self):
+        """Issue #14: P1000/P1500 Plus (p11uve) use 20s lease renewal; P2001 Plus uses 45s."""
+        c_p1500 = DummyCoord(DummyClient(product_key="p11uve", product_name="P1500 Plus"))
+        self.assertEqual(c_p1500._lan_lease_renewal_interval(), 20.0)
+
+        c_p2001 = DummyCoord(DummyClient(product_key="p11wN7", product_name="P2001-PLUS-TT"))
+        self.assertEqual(c_p2001._lan_lease_renewal_interval(), 45.0)
+
 
 if __name__ == "__main__":
     unittest.main()

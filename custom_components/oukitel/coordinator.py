@@ -40,7 +40,7 @@ from .auth_refresh import try_refresh_auth_key
 _LOGGER = logging.getLogger(__name__)
 
 _LAN_STALE_TIMEOUT = 90.0
-_LAN_RECONNECT_DELAY = 2.0
+_LAN_RECONNECT_DELAY = 10.0
 _LAN_SILENT_MAX_DELAY = 45.0
 _CLOUD_SNAPSHOT_INTERVAL = 60.0
 _LAN_RETRY_INTERVAL = 10.0
@@ -794,11 +794,24 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         finally:
             self._lan_setup_in_flight = False
 
+    def _lan_lease_renewal_interval(self) -> float:
+        """Return model-appropriate proactive LAN Tag 100 = 1 lease renewal interval.
+
+        P1000 Plus / P1500 Plus (p11uve) expire LAN reporting after ~30s -> renew every 20s.
+        P2001 Plus and other models keep leases ~90s -> renew every 45s.
+        """
+        pk = (getattr(self.client, "product_key", None) or "").strip().lower()
+        pn = (getattr(self.client, "product_name", None) or getattr(self.client, "device_name", "") or "").lower()
+        if pk == "p11uve" or "1500" in pn or "1000" in pn:
+            return 20.0
+        return 45.0
+
     async def _start_lan_session(self, host: str, auth_key: str) -> None:
         session = LocalSession(
             host=host,
             auth_key_b64=auth_key,
             on_telemetry=self._on_lan_telemetry,
+            lease_renewal_interval=self._lan_lease_renewal_interval(),
         )
         self._lan_session = session
         try:
@@ -957,6 +970,7 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
                 host=target,
                 auth_key_b64=auth_key,
                 on_telemetry=self._on_lan_telemetry,
+                lease_renewal_interval=self._lan_lease_renewal_interval(),
             )
             try:
                 await self._lan_session.connect()
