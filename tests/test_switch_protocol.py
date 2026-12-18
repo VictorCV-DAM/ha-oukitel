@@ -166,6 +166,91 @@ class SwitchProtocolDetectionTests(unittest.TestCase):
         c_p2001 = DummyCoord(DummyClient(product_key="p11wN7", product_name="P2001-PLUS-TT"))
         self.assertEqual(c_p2001._lan_lease_renewal_interval(), 45.0)
 
+    def test_frame_assembler_resyncs_on_corrupt_giant_length(self):
+        """Corrupt 0xAAAA header with body_len > 4096 must immediately resync to the next valid frame."""
+        from custom_components.oukitel.local_frame import FrameAssembler, build_frame
+
+        asm = FrameAssembler()
+        corrupt_prefix = b"\xaa\xaa\xea\x60\x00"  # body_len = 60000
+        valid_frame = build_frame(1001, 28728, b"")
+        frames = asm.feed(corrupt_prefix + valid_frame)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0], 1001)
+        self.assertEqual(frames[0][1], 28728)
+
+    def test_failed_handshake_closes_tcp_writer_no_zombie_socket(self):
+        """Failed handshake after TCP open_connection must immediately close the StreamWriter."""
+        import asyncio
+        import base64
+        from unittest.mock import patch
+        from custom_components.oukitel.local_session import LocalSession, LocalSessionError
+
+        class ClosableWriter:
+            def __init__(self):
+                self.closed = False
+            def get_extra_info(self, name):
+                return None
+            def is_closing(self):
+                return self.closed
+            def write(self, data):
+                pass
+            async def drain(self):
+                pass
+            def close(self):
+                self.closed = True
+            async def wait_closed(self):
+                pass
+
+        class EOFReader:
+            async def read(self, n):
+                return b""  # Peer drops during handshake -> LocalSessionError
+
+        async def _run():
+            writer = ClosableWriter()
+            reader = EOFReader()
+            key_b64 = base64.b64encode(b"0123456789abcdef").decode()
+            sess = LocalSession("127.0.0.1", key_b64, lambda _: None)
+
+            async def _fake_open_conn(host, port):
+                return reader, writer
+
+            with patch("asyncio.open_connection", side_effect=_fake_open_conn):
+                with self.assertRaises(LocalSessionError):
+                    await sess.connect()
+            self.assertTrue(writer.closed)
+
+        asyncio.run(_run())
+
+    def test_uart_frame_pacing_enforces_minimum_gap(self):
+        """Consecutive frames sent on LocalSession must be spaced by ~50ms to protect 2-wire UART."""
+        import asyncio
+        import base64
+        import time
+        from custom_components.oukitel.local_session import LocalSession
+
+        class TimestampWriter:
+            def __init__(self):
+                self.timestamps = []
+            def is_closing(self):
+                return False
+            def write(self, data):
+                self.timestamps.append(time.monotonic())
+            async def drain(self):
+                pass
+
+        async def _run():
+            key_b64 = base64.b64encode(b"0123456789abcdef").decode()
+            sess = LocalSession("127.0.0.1", key_b64, lambda _: None)
+            writer = TimestampWriter()
+            sess._writer = writer
+            sess._iv = b"1234567890123456"
+            await sess.send_heartbeat()
+            await sess.send_heartbeat()
+            self.assertEqual(len(writer.timestamps), 2)
+            self.assertGreaterEqual(writer.timestamps[1] - writer.timestamps[0], 0.04)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

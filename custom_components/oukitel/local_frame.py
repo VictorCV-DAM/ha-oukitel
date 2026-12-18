@@ -122,6 +122,10 @@ class FrameAssembler:
             if len(self._buf) < 9:
                 break
             body_len = struct.unpack_from(">H", self._buf, 2)[0]
+            if body_len < 5 or body_len > 4096:
+                _LOGGER.debug("oukitel: invalid frame length %s — resyncing stream", body_len)
+                del self._buf[:2]
+                continue
             total = 4 + body_len
             if len(self._buf) < total:
                 break

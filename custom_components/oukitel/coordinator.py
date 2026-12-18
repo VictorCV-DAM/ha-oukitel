@@ -769,7 +769,8 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
                 )
 
             # Seed initial state and static diagnostics (temp, BMS_Version, AC_Version, etc.) from Cloud shadow
-            if getattr(self.client, "access_token", None):
+            # (strictly skipped in Solo LAN mode so MODE_LAN performs zero cloud calls)
+            if self.connection_mode != MODE_LAN and getattr(self.client, "access_token", None):
                 try:
                     cloud_snapshot = await self.hass.async_add_executor_job(self.client.get_telemetry)
                     if cloud_snapshot:
@@ -817,6 +818,7 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         try:
             await session.connect()
         except (LocalSessionError, LocalAuthError) as exc:
+            await session.close()
             if isinstance(exc, LocalAuthError):
                 alt_key = None
                 if self.config_entry:
@@ -870,17 +872,8 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         self._lan_active = True
         self._lan_connected_at = time.monotonic()
         self._lan_session_got_telemetry = False
-        # Initialize _lan_last_report on the very first session; if telemetry is
-        # already stale, a silent TCP handshake must NOT clear telemetry_stale!
-        if self._lan_last_report is None:
-            self._lan_last_report = time.monotonic()
         _LOGGER.info("oukitel: LAN session established and active with %s!", host)
         self._lan_listen_task = asyncio.ensure_future(self._lan_read_loop(host, auth_key))
-        try:
-            await session.request_read()
-            _LOGGER.debug("oukitel: Initial LAN telemetry read requested")
-        except Exception as read_exc:
-            _LOGGER.debug("oukitel: Initial request_read notice: %s", read_exc)
 
     async def _lan_read_loop(self, host: str, auth_key: str) -> None:
         reconnect_delay = _LAN_RECONNECT_DELAY
@@ -898,7 +891,7 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
             was_recycled = bool(self._lan_session and getattr(self._lan_session, "recycled", False))
             session_duration = (
                 time.monotonic() - self._lan_connected_at
-                if self._lan_connected_at > 0
+                if (self._lan_connected_at and self._lan_connected_at > 0)
                 else 0.0
             )
             if self._lan_session:
@@ -978,12 +971,10 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
                 self._lan_connected_at = time.monotonic()
                 self._lan_session_got_telemetry = False
                 _LOGGER.info("oukitel: LAN session re-established with %s!", target)
-                try:
-                    await self._lan_session.request_read()
-                except Exception as read_exc:
-                    _LOGGER.debug("oukitel: Reconnect request_read notice: %s", read_exc)
             except (LocalSessionError, LocalAuthError) as exc:
                 _LOGGER.debug("oukitel: LAN reconnect attempt failed: %s", exc)
+                if self._lan_session is not None:
+                    await self._lan_session.close()
                 if isinstance(exc, LocalAuthError):
                     alt_key = None
                     if self.config_entry:
@@ -1202,23 +1193,6 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
         self._lan_has_valid_telemetry = False
         self._lan_last_rearm = 0.0
 
-    async def _async_rearm_lan(self) -> bool:
-        """Re-arm high-frequency telemetry subscription on an existing silent socket."""
-        session = self._lan_session
-        if session is None:
-            return False
-        self._lan_last_rearm = time.monotonic()
-        _LOGGER.debug(
-            "oukitel: LAN telemetry silent > %.1fs — re-arming subscription on existing socket",
-            _LAN_REARM_TIMEOUT,
-        )
-        try:
-            await session.resubscribe()
-        except Exception as exc:
-            _LOGGER.debug("oukitel: LAN re-arm failed: %s", exc)
-            return False
-        return True
-
     async def _force_lan_reconnect(self) -> None:
         """Drop a silent session so the background read loop cleanly reconnects."""
         _LOGGER.info(
@@ -1307,7 +1281,7 @@ class OukitelDataCoordinator(DataUpdateCoordinator):
             return _build_paused_data(self._lan_state or self.data)
 
         now = time.monotonic()
-        last_activity = max(self._lan_last_report or 0.0, self._lan_connected_at)
+        last_activity = max(self._lan_last_report or 0.0, self._lan_connected_at or 0.0)
         stale = (
             self._lan_last_report is not None
             and last_activity > 0.0

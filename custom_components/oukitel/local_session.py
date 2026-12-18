@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import struct
 import time
 from collections.abc import Callable
@@ -45,13 +46,14 @@ from .local_scan import (
 _LOGGER = logging.getLogger(__name__)
 
 _CONNECT_TIMEOUT = 15.0
-_READ_TIMEOUT = 30.0
+_READ_TIMEOUT = 45.0
 _KEEPALIVE_INTERVAL = 10.0
 _LEASE_RENEWAL_INTERVAL = 45.0
 _INITIAL_TELEMETRY_TIMEOUT = 35.0
 _SILENCE_PROBE_THRESHOLD = 35.0
 _CLOSE_TIMEOUT = 5.0
 _WRITE_ACK_TIMEOUT = 3.0
+_MIN_FRAME_PACING = 0.05
 
 
 class LocalSessionError(Exception):
@@ -92,6 +94,8 @@ class LocalSession:
         self.recycled: bool = False
         self._write_ack_event = asyncio.Event()
         self._write_ack_lock = asyncio.Lock()
+        self._io_write_lock = asyncio.Lock()
+        self._last_tx_time: float = 0.0
         self._pending_write_tag: int | None = None
 
     def _next_pid(self) -> int:
@@ -114,11 +118,24 @@ class LocalSession:
         except (OSError, asyncio.TimeoutError) as exc:
             raise LocalSessionError(f"Cannot reach {self._host}:{_TCP_PORT}") from exc
 
-        _LOGGER.debug("oukitel: LAN TCP socket open, starting handshake")
-        await self._handshake()
-        _LOGGER.debug("oukitel: LAN subscribing to telemetry")
-        await self._subscribe()
-        self._keepalive_task = asyncio.ensure_future(self._keepalive_loop())
+        try:
+            sock = self._writer.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            _LOGGER.debug("oukitel: LAN TCP socket open, starting handshake")
+            await self._handshake()
+            _LOGGER.debug("oukitel: LAN subscribing to telemetry")
+            await self._subscribe()
+            now = time.monotonic()
+            self._last_telemetry_time = now
+            self._session_start_time = now
+            self._keepalive_task = asyncio.ensure_future(self._keepalive_loop())
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         if self._keepalive_task and not self._keepalive_task.done():
@@ -151,6 +168,21 @@ class LocalSession:
             for _pid, cmd, payload in self._assembler.feed(chunk):
                 await self._handle(cmd, payload)
 
+    async def _write_frame(self, frame: bytes) -> None:
+        """Serialize all outbound TCP frames with 50ms minimum pacing to protect the 2-wire STM32 UART."""
+        if not self._writer or self._writer.is_closing():
+            raise LocalSessionError("LAN socket not connected")
+        async with self._io_write_lock:
+            if not self._writer or self._writer.is_closing():
+                raise LocalSessionError("LAN socket not connected")
+            if self._last_tx_time > 0.0:
+                elapsed = time.monotonic() - self._last_tx_time
+                if elapsed < _MIN_FRAME_PACING:
+                    await asyncio.sleep(_MIN_FRAME_PACING - elapsed)
+            self._writer.write(frame)
+            await self._writer.drain()
+            self._last_tx_time = time.monotonic()
+
     async def send_write(
         self,
         tag: int,
@@ -166,9 +198,8 @@ class LocalSession:
             body = ttlv_encode([(tag, kind, value)])
             ciphertext = aes_encrypt(self._key, self._iv, body)
             frame = build_frame(self._next_pid(), _CMD_WRITE, ciphertext)
-            self._writer.write(frame)
-            await self._writer.drain()
             try:
+                await self._write_frame(frame)
                 await asyncio.wait_for(self._write_ack_event.wait(), timeout=ack_timeout)
             except asyncio.TimeoutError as exc:
                 raise LocalSessionError(
@@ -187,8 +218,7 @@ class LocalSession:
 
     async def _send_raw(self, cmd: int, payload: bytes = b"") -> None:
         pid = self._next_pid()
-        self._writer.write(build_frame(pid, cmd, payload))
-        await self._writer.drain()
+        await self._write_frame(build_frame(pid, cmd, payload))
 
     async def _recv_cmd(self, expected_cmd: int, timeout: float = 10.0) -> bytes:
         deadline = asyncio.get_event_loop().time() + timeout
@@ -247,18 +277,16 @@ class LocalSession:
         if not self._writer or self._writer.is_closing() or not self._iv:
             return
         hb_cipher = aes_encrypt(self._key, self._iv, b"")
-        self._writer.write(build_frame(self._next_pid(), _CMD_PING, hb_cipher))
-        await self._writer.drain()
+        await self._write_frame(build_frame(self._next_pid(), _CMD_PING, hb_cipher))
 
     async def _subscribe(self) -> None:
         # 1. Mode high-frequency LAN (cmd 19): tag 100 = 1 (局域网高频上报 - LAN high frequency report)
         body = ttlv_encode([(_TAG_REPORT_MODE, "num", 1)])
         ciphertext = aes_encrypt(self._key, self._iv, body)
-        self._writer.write(build_frame(self._next_pid(), _CMD_WRITE, ciphertext))
-        await self._writer.drain()
+        await self._write_frame(build_frame(self._next_pid(), _CMD_WRITE, ciphertext))
         self._last_subscribe_time = time.monotonic()
 
-        # 2. Real Heartbeat (cmd 28727 / _CMD_PING) to trigger initial response
+        # 2. Real Heartbeat (cmd 28727 / _CMD_PING) paced via _write_frame to trigger initial response
         await self.send_heartbeat()
 
     async def resubscribe(self) -> None:
@@ -267,8 +295,7 @@ class LocalSession:
             return
         body = ttlv_encode([(_TAG_REPORT_MODE, "num", 1)])
         ciphertext = aes_encrypt(self._key, self._iv, body)
-        self._writer.write(build_frame(self._next_pid(), _CMD_WRITE, ciphertext))
-        await self._writer.drain()
+        await self._write_frame(build_frame(self._next_pid(), _CMD_WRITE, ciphertext))
         self._last_subscribe_time = time.monotonic()
 
     async def _keepalive_loop(self) -> None:
