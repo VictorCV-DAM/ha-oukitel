@@ -251,6 +251,44 @@ class SwitchProtocolDetectionTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_periodic_30m_session_recycle_is_active(self):
+        """Regression guard: 30-minute session recycling (_SESSION_RECYCLE_INTERVAL = 1800s) must remain enabled to prevent FCM100D per-session heap exhaustion."""
+        import asyncio
+        import base64
+        import time
+        from unittest.mock import patch
+        from custom_components.oukitel import local_session
+
+        self.assertEqual(local_session._SESSION_RECYCLE_INTERVAL, 1800.0)
+
+        class RecycleWriter:
+            def __init__(self):
+                self.closed = False
+            def is_closing(self):
+                return self.closed
+            def close(self):
+                self.closed = True
+
+        async def _run():
+            key_b64 = base64.b64encode(b"0123456789abcdef").decode()
+            sess = local_session.LocalSession("127.0.0.1", key_b64, lambda _: None)
+            writer = RecycleWriter()
+            sess._writer = writer
+            sess._got_telemetry = True
+            sess._last_telemetry_time = time.monotonic()
+            sess._session_start_time = time.monotonic() - 1805.0
+
+            async def _fast_sleep(_):
+                return None
+
+            with patch("asyncio.sleep", side_effect=_fast_sleep):
+                await sess._keepalive_loop()
+
+            self.assertTrue(sess.recycled)
+            self.assertTrue(writer.closed)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

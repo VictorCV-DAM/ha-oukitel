@@ -1,7 +1,7 @@
 """Constants for the Oukitel Power Station integration."""
 
 DOMAIN = "oukitel"
-VERSION = "1.5.23-beta.3"
+VERSION = "1.5.23-beta.4"
 
 CONF_REGION = "region"
 CONF_EMAIL = "email"

@@ -51,6 +51,7 @@ _KEEPALIVE_INTERVAL = 10.0
 _LEASE_RENEWAL_INTERVAL = 45.0
 _INITIAL_TELEMETRY_TIMEOUT = 35.0
 _SILENCE_PROBE_THRESHOLD = 35.0
+_SESSION_RECYCLE_INTERVAL = 1800.0
 _CLOSE_TIMEOUT = 5.0
 _WRITE_ACK_TIMEOUT = 3.0
 _MIN_FRAME_PACING = 0.05
@@ -321,9 +322,20 @@ class LocalSession:
                         self._writer.close()
                     break
 
+                # Periodic session recycling: close socket cleanly every 30 minutes to free Quectel FCM100D per-session heap
+                if self._got_telemetry and (now - self._session_start_time >= _SESSION_RECYCLE_INTERVAL):
+                    self.recycled = True
+                    _LOGGER.info(
+                        "oukitel: LAN session periodic recycling (%.0f min) to free microcontroller session buffers",
+                        _SESSION_RECYCLE_INTERVAL / 60.0,
+                    )
+                    if self._writer and not self._writer.is_closing():
+                        self._writer.close()
+                    break
+
                 # Only send frames when the connection is actively delivering telemetry (< 10s silence).
                 # Proactively renew the firmware Tag 100 = 1 lease while healthy (45s default, 20s on P1000/P1500 Plus),
-                # never tear down a healthy streaming TCP socket voluntarily, and never write into a silent socket.
+                # and never write anything into a silent/stalled socket during a Wi-Fi drop.
                 if telemetry_silence < _KEEPALIVE_INTERVAL:
                     if self._got_telemetry and (now - self._last_subscribe_time >= self._lease_renewal_interval):
                         await self.resubscribe()

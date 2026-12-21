@@ -40,7 +40,7 @@ from .auth_refresh import try_refresh_auth_key
 _LOGGER = logging.getLogger(__name__)
 
 _LAN_STALE_TIMEOUT = 90.0
-_LAN_RECONNECT_DELAY = 10.0
+_LAN_RECONNECT_DELAY = 3.0
 _LAN_SILENT_MAX_DELAY = 45.0
 _CLOUD_SNAPSHOT_INTERVAL = 60.0
 _LAN_RETRY_INTERVAL = 10.0
