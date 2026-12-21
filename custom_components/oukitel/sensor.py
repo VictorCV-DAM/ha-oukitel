@@ -415,18 +415,21 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
         real_in = max(total_in, ac_in + dc_in)
         real_out = max(total_out, ac_out + dc_out)
         net_power = real_in - real_out
+        ac_mains_in = max(ac_in, total_in - dc_in)
 
         # 1. Remaining Time: General LCD display value (what appears on station LCD)
         if self._key == "remaining_time":
+            batt = self.coordinator.data.get("battery_percentage", 0) or 0
+            if ac_mains_in > 10.0 and batt >= 99:
+                return 0
             val = self.coordinator.data.get("remain_time")
             if val is None or val == 0:
                 val = self.coordinator.data.get("remain_charging_time")
             if val is None:
                 val = 0
             if (val == 0 or val >= 5940) and abs(net_power) > 5.0:
-                batt = self.coordinator.data.get("battery_percentage", 0) or 0
                 cap_wh = get_battery_capacity_wh(self.client)
-                if net_power < -5.0 and batt > 0:
+                if net_power < -5.0 and batt > 0 and not (ac_mains_in > 10.0 and net_power > -25.0):
                     val = int(((batt / 100.0) * cap_wh / abs(net_power)) * 60)
                 elif net_power > 5.0 and batt < 100:
                     val = int((((100.0 - batt) / 100.0) * cap_wh / net_power) * 60)
@@ -434,6 +437,9 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
 
         # 2. Remaining Discharge Time: Autonomy remaining while draining battery
         if self._key == "remain_time":
+            # In UPS bypass / AC mains present (unless heavy deficit >25W), battery is NOT discharging
+            if ac_mains_in > 10.0 and net_power > -25.0:
+                return 0
             # If net power is charging or idle (real_in >= real_out - 5W), battery is NOT discharging
             if net_power >= -5.0:
                 return 0
@@ -450,7 +456,7 @@ class OukitelSensor(CoordinatorEntity, SensorEntity):
         # 3. Remaining Charge Time: Estimated time to reach 100% full
         if self._key == "remain_charging_time":
             batt = self.coordinator.data.get("battery_percentage")
-            if batt is not None and batt >= 100:
+            if batt is not None and (batt >= 100 or (ac_mains_in > 10.0 and batt >= 99)):
                 return 0
 
             # If net power is discharging or idle (real_in <= real_out + 5W), battery is NOT charging

@@ -150,6 +150,41 @@ class OnBatterySensorTests(unittest.TestCase):
         self.assertIsNone(tracker.smoothed_discharge_minutes)
         self.assertIsNone(tracker.empty_timestamp)
 
+    def test_predictive_timestamp_5min_deadband(self):
+        """Minor wattage jitter (<5 min shift) must NOT churn empty_timestamp in HA activity log."""
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from custom_components.oukitel.coordinator import OukitelPredictiveTracker
+
+        fixed_now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=timezone.utc)
+        tracker = OukitelPredictiveTracker(self.client)
+
+        with patch("custom_components.oukitel.coordinator.dt_util.utcnow", return_value=fixed_now):
+            # Discharging at 500W, 50% of ~1024Wh -> ~61 min
+            tracker.update({
+                "battery_percentage": 50.0,
+                "total_input_power": 0.0,
+                "total_output_power": 500.0,
+                "ac_input": 0.0,
+                "dc_input": 0.0,
+                "ac_output_power": 500.0,
+                "dc_output_power": 0.0,
+            })
+            first_ts = tracker.empty_timestamp
+            self.assertIsNotNone(first_ts)
+
+            # Small jitter to 510W (~1 min shift) -> timestamp MUST remain unchanged
+            tracker.update({
+                "battery_percentage": 50.0,
+                "total_input_power": 0.0,
+                "total_output_power": 510.0,
+                "ac_input": 0.0,
+                "dc_input": 0.0,
+                "ac_output_power": 510.0,
+                "dc_output_power": 0.0,
+            })
+            self.assertEqual(tracker.empty_timestamp, first_ts)
+
     def test_mains_unplugged_triggers_battery_mode(self):
         """When mains cable is disconnected (ac_in drops to 0), sensor switches to True."""
         coord = MockCoordinator({

@@ -317,7 +317,13 @@ class OukitelPredictiveTracker:
                 minutes = hours * 60.0
                 self.smoothed_discharge_minutes = max(1, round(minutes))
                 target_dt = dt_util.utcnow() + timedelta(minutes=self.smoothed_discharge_minutes)
-                self.empty_timestamp = target_dt.replace(second=0, microsecond=0)
+                new_ts = target_dt.replace(second=0, microsecond=0)
+                # 5-minute deadband prevents HA activity log spam from +-1 min load jitter
+                if (
+                    self.empty_timestamp is None
+                    or abs((new_ts - self.empty_timestamp).total_seconds()) >= 300.0
+                ):
+                    self.empty_timestamp = new_ts
             else:
                 self.smoothed_discharge_minutes = None
                 self.empty_timestamp = None
@@ -339,7 +345,13 @@ class OukitelPredictiveTracker:
                 minutes = hours * 60.0
                 self.smoothed_charge_minutes = max(1, round(minutes))
                 target_dt = dt_util.utcnow() + timedelta(minutes=self.smoothed_charge_minutes)
-                self.full_charge_timestamp = target_dt.replace(second=0, microsecond=0)
+                new_ts = target_dt.replace(second=0, microsecond=0)
+                # 5-minute deadband prevents HA activity log spam from +-1 min charge jitter
+                if (
+                    self.full_charge_timestamp is None
+                    or abs((new_ts - self.full_charge_timestamp).total_seconds()) >= 300.0
+                ):
+                    self.full_charge_timestamp = new_ts
             else:
                 self.smoothed_charge_minutes = None
                 self.full_charge_timestamp = None
